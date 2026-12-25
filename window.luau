@@ -207,8 +207,40 @@ local function tell_block(cx: WindowCx, pane: number?, action: string?, go: host
 	cx.hosts:send(nil, { pane = pane, chords = chords, action = action, go = go })
 end
 
-local function open_block(cx: WindowCx, block: string, args: { string }?, how: "tab" | "beside"): number?
-	local pane = cx:new_block("gitlab." .. block, args, how)
+-- The narrowest pane, in cells, that a block opens beside: half is left to each.
+local SPLIT_COLS = 180
+
+-- The focused pane when it is wide enough to share, else nil, for a tab. The
+-- window has no call for a pane's size, but `tern inspect` tells it.
+local function find_room(cx: WindowCx, done: (cx: WindowCx, beside: number?) -> ())
+	local focused = pane_at(cx, cx.session:focused())
+	if not focused or focused.floating then
+		done(cx, nil)
+		return
+	end
+	gitlab.run("tern", { "inspect", "--json" }, { timeout_ms = 1000 }, function(result, now: WindowCx?)
+		local beside: number? = nil
+		if result.status == 0 then
+			for _, session in tern.json.decode(result.stdout).sessions do
+				for _, tab in session.tabs do
+					for _, pane in tab.blocks do
+						if pane.id == focused.pane and (tonumber(pane.cols) or 0) >= SPLIT_COLS then
+							beside = focused.pane
+						end
+					end
+				end
+			end
+		end
+		local after = now or cx
+		done(after, if pane_at(after, beside) then beside else nil)
+	end)
+end
+
+-- Right of the pane `beside`, else in a tab of its own.
+local function open_block(cx: WindowCx, block: string, args: { string }?, beside: number?): number?
+	local pane = if beside
+		then cx:new_block("gitlab." .. block, args, "beside", { target = beside, dir = "right" })
+		else cx:new_block("gitlab." .. block, args, "tab")
 	if not pane then
 		cx:toast("error", "GitLab is not available on this host", "Install the gitlab plugin there.")
 	end
@@ -222,35 +254,53 @@ end
 -- The pane that shows lists: one per window, as each open one polls.
 local list_pane: number? = nil
 
-local function show_list(cx: WindowCx, target: hosts.Target)
-	local pane = pane_at(cx, list_pane)
-	if pane and is_own(pane) then
-		cx.layout:focus(pane.pane)
-		tell_block(cx, pane.pane, nil, target)
-	else
-		list_pane = open_block(cx, "page", args_of(target), "tab")
+-- Focuses the pane `id` on `target`, if it still is a GitLab block.
+local function reuse(cx: WindowCx, id: number?, target: hosts.Target): boolean
+	local pane = pane_at(cx, id)
+	if not pane or not is_own(pane) then
+		return false
 	end
+	cx.layout:focus(pane.pane)
+	tell_block(cx, pane.pane, nil, target)
+	return true
+end
+
+local function show_list(cx: WindowCx, target: hosts.Target)
+	if reuse(cx, list_pane, target) then
+		return
+	end
+	find_room(cx, function(now, beside)
+		-- Asked twice in a row, the first answer has opened it.
+		if not reuse(now, list_pane, target) then
+			list_pane = open_block(now, "page", args_of(target), beside)
+		end
+	end)
 end
 
 -- The pane each merge request, issue or pipeline was opened in.
 local details: { [string]: number } = {}
 
--- In a tab of its own, or floating over the focused pane.
-local function show_detail(cx: WindowCx, target: hosts.Target, how: "tab" | "float")
+-- Beside the focused pane or in a tab, as there is room, or floating over it.
+local function show_detail(cx: WindowCx, target: hosts.Target, how: "room" | "float")
 	local key = table.concat({ target.kind, target.host, target.project, target.id }, " ")
-	local shown = pane_at(cx, details[key])
-	if shown and is_own(shown) then
-		cx.layout:focus(shown.pane)
-		tell_block(cx, shown.pane, nil, target)
+	if reuse(cx, details[key], target) then
+		return
+	end
+	if how == "room" then
+		find_room(cx, function(now, beside)
+			if not reuse(now, details[key], target) then
+				details[key] = open_block(now, "page", args_of(target), beside) :: any
+			end
+		end)
 		return
 	end
 	local over = cx.session:focused()
-	local opened = open_block(cx, "page", args_of(target), if how == "tab" then "tab" else "beside")
+	local opened = open_block(cx, "page", args_of(target), over)
 	if not opened then
 		return
 	end
 	details[key] = opened
-	if how == "float" and over then
+	if over then
 		cx.layout:float(opened, over, "tr", { focus = true, size = { 0.64, 0.9 } })
 		cx.layout:focus(opened)
 	end
@@ -260,7 +310,7 @@ local function show(cx: WindowCx, target: hosts.Target)
 	if target.id == "" then
 		show_list(cx, target)
 	else
-		show_detail(cx, target, "tab")
+		show_detail(cx, target, "room")
 	end
 end
 
@@ -319,13 +369,23 @@ tern.command({
 	icon = "branch",
 	keys = { "ctrl+alt+c" },
 	run = function(cx: WindowCx)
-		for _, pane in cx.session:panes() do
-			if pane.block == "gitlab.checkouts" then
-				cx.layout:focus(pane.pane)
-				return
+		local function focus(now: WindowCx): boolean
+			for _, pane in now.session:panes() do
+				if pane.block == "gitlab.checkouts" then
+					now.layout:focus(pane.pane)
+					return true
+				end
 			end
+			return false
 		end
-		open_block(cx, "checkouts", nil, "tab")
+		if focus(cx) then
+			return
+		end
+		find_room(cx, function(now, beside)
+			if not focus(now) then
+				open_block(now, "checkouts", nil, beside)
+			end
+		end)
 	end,
 })
 
@@ -366,7 +426,7 @@ tern.command({
 	run = with_mr("This branch has no pipeline", function(cx, mr)
 		local target = if mr.pipeline_url then hosts.web(mr.pipeline_url) else nil
 		if target then
-			show_detail(cx, target, "tab")
+			show_detail(cx, target, "room")
 		elseif mr.pipeline_url then
 			cx:open(mr.pipeline_url)
 		end
@@ -463,11 +523,7 @@ local function by_id(
 						after:toast("error", invalid, "For example, " .. example .. ".")
 						return
 					end
-					show_detail(
-						after,
-						{ kind = kind, host = host, project = project, id = number, tab = nil },
-						"tab"
-					)
+					show_detail(after, { kind = kind, host = host, project = project, id = number, tab = nil }, "room")
 				end)
 			end)
 		end,

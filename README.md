@@ -113,6 +113,8 @@ The plugin reads `glab`'s config (`$GLAB_CONFIG_DIR/config.yml`, or `glab-cli/co
 
 Every command is in the palette and can be bound in Settings › Keyboard.
 
+Blocks open to the right of the focused pane when it is at least 180 columns wide, else in a new tab. A block that is already open is focused where it is.
+
 | Command | Action | Default key | What it does |
 | --- | --- | --- | --- |
 | List merge requests | `plugin.gitlab.list_mrs` | — | Lists merge requests of the focused folder's project — or switches the focused GitLab block to merge requests. Without a project, your own. |
@@ -120,7 +122,7 @@ Every command is in the palette and can be bound in Settings › Keyboard.
 | List pipelines | `plugin.gitlab.list_pipelines` | — | Project pipelines, or your own open MRs' pipelines without a project. |
 | List my merge requests | `plugin.gitlab.my_mrs` | `Ctrl+Alt+M` | Opens the block on your open merge requests. |
 | List my issues | `plugin.gitlab.my_issues` | — | Your assigned issues. |
-| Show ovnfs checkouts | `plugin.gitlab.checkouts` | `Ctrl+Alt+C` | Focuses the Checkouts block, or opens it in a new tab. |
+| Show ovnfs checkouts | `plugin.gitlab.checkouts` | `Ctrl+Alt+C` | Focuses the Checkouts block, or opens it. |
 | Show this branch's merge request | `plugin.gitlab.mr_detail` | `Ctrl+Alt+D` | The open MR of the focused folder's checked-out branch. |
 | Open this branch's merge request in the browser | `plugin.gitlab.open_mr` | — | Opens its web URL. |
 | Show this branch's pipeline | `plugin.gitlab.open_pipeline` | — | The branch MR's pipeline, or opens its URL. |

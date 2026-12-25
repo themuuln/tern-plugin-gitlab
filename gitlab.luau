@@ -18,7 +18,7 @@ end
 local TIMEOUT_MS = 30 * 1000
 -- Looked in before PATH, which may lack Homebrew's directory or name an older
 -- ovnfs first (one without `rm --if-id`).
-local BIN_DIRS = { "/opt/homebrew/bin/", "/usr/local/bin/" }
+local BIN_DIRS = { "/opt/homebrew/bin/", "/usr/local/bin/", "/Applications/Tern.app/Contents/MacOS/" }
 
 -- Branches per alias and aliases per request: a request of five aliases
 -- scores 204 of the 250 complexity points GitLab allows.
