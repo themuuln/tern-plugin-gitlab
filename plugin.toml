@@ -1,0 +1,24 @@
+schema = 1
+id = "gitlab"
+name = "GitLab"
+version = "0.8.0"
+description = "Merge requests, issues, pipelines and ovnfs checkouts, on gitlab.com and your own GitLab."
+icon = "merge"
+host = "host.luau"
+window = "window.luau"
+styles = ["gitlab.css"]
+
+[[blocks]]
+id = "page"
+title = "GitLab"
+icon = "pull"
+
+[[blocks]]
+id = "checkouts"
+title = "Checkouts"
+icon = "branch"
+
+[icons]
+pull = "icons/pull.svg"
+issue = "icons/issue.svg"
+run = "icons/run.svg"
