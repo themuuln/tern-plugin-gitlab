@@ -106,7 +106,7 @@ The plugin reads `glab`'s config (`$GLAB_CONFIG_DIR/config.yml`, or `glab-cli/co
 
 ### Blocks
 
-- **GitLab** (`gitlab.page`) — lists and pages for merge requests, issues and pipelines, with a back/forward history. Open it from the command palette (**New GitLab block**) or with any of the list commands below.
+- **GitLab** (`gitlab.page`) — lists and pages for merge requests, issues and pipelines, with a back/forward history. Open it from the command palette (**New GitLab block**, which starts on the focused folder's project when it is on GitLab) or with any of the list commands below. The toolbar's **Merge requests / Issues / Pipelines** tabs switch between a project's lists in place.
 - **Checkouts** (`gitlab.checkouts`) — ovnfs checkouts of GitLab repositories (open from **New Checkouts block** or **Show ovnfs checkouts**).
 
 ### Commands
@@ -124,6 +124,9 @@ Every command is in the palette and can be bound in Settings › Keyboard.
 | Show this branch's merge request | `plugin.gitlab.mr_detail` | `Ctrl+Alt+D` | The open MR of the focused folder's checked-out branch. |
 | Open this branch's merge request in the browser | `plugin.gitlab.open_mr` | — | Opens its web URL. |
 | Show this branch's pipeline | `plugin.gitlab.open_pipeline` | — | The branch MR's pipeline, or opens its URL. |
+| Open merge request by number… | `plugin.gitlab.mr_by_id` | — | Asks for an id (`!2614` or `2614`) and opens it in the focused project: the GitLab block's project, or the focused folder's repository. |
+| Open issue by number… | `plugin.gitlab.issue_by_id` | — | Asks for an id (`#42` or `42`) and opens it in the focused project. |
+| Open pipeline by ID… | `plugin.gitlab.pipeline_by_id` | — | Asks for an id (`#68640` or `68640`) and opens it in the focused project. |
 | Sign in to GitLab | `plugin.gitlab.sign_in` | — | Asks for a host and runs `glab auth login` for it in a tab. |
 
 Every action of the blocks is also a command (`GitLab: …` and `Checkouts: …`, ids `plugin.gitlab.page-<action>` and `plugin.gitlab.checkouts-<action>`), so any key shown below can be rebound.
@@ -134,7 +137,7 @@ Press `?` in the block for the current sheet. Defaults:
 
 | Key | Action |
 | --- | --- |
-| `1` / `2` / `3` | Merge requests / Issues / Pipelines list |
+| `1` / `2` / `3` (or the toolbar tabs) | Merge requests / Issues / Pipelines list of the same project, in place |
 | `u` | Go to a project (recent, your work, your projects, or type `group/project` or an address) |
 | `h` / `l` | Back / forward |
 | `Tab` / `Shift+Tab` | Next / previous tab (list tabs, or a merge request's tabs) |
@@ -208,9 +211,10 @@ Right-click a checkout for *Reveal in Finder* and the same actions.
 
 ### Search and filters
 
-- `/` searches the loaded rows by title, project, author, label and pipeline state.
+- `/` searches the loaded rows (`?` shows the syntax). Terms are case-insensitive and ANDed; `"quoted phrases"` match as a phrase; `-term` and `-"phrase"` exclude; `@user`, `author:`, `label:`, `repo:`, `branch:` and `status:` filter existing row metadata (exact, case-insensitive). Plain text on project merge requests and issues is still sent to GitLab's server search; operators are never sent as text. Local filtering is limited to the loaded rows, shown in the list footer, and **Load more** remains available even when there are no local matches yet.
+- Numeric IIDs (`2430`, `!2430`, `#88`) and pasted same-host, same-project detail URLs (`.../-/merge_requests/2430`, `.../-/issues/88`, `.../-/pipelines/68640`) look up that item directly, even outside the loaded page. A URL of another host, project or kind never triggers a lookup.
 - `f` opens a picker for **Repository**, **Label** (scoped labels are grouped by scope), **Author** and **Pipeline**. Choices within a group are alternatives; every group must match.
-- Project pipelines also have branch/tag and username fields (`/` focuses branch/tag, `f` username) and a source filter.
+- Pipeline lists add the general search above (`/`) for ID/`#ID`, short/full SHA prefix, branch, status, source and user, alongside the branch/tag and username server fields (`f` focuses username) and a source filter.
 
 ### Links and the widget
 

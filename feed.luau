@@ -94,6 +94,21 @@ function M.turn(feed: Feed, name: string, keep: boolean)
 	M.refresh(feed)
 end
 
+-- Goes over to `name` when its kept answer is still fresh, without asking
+-- again. False when there is nothing fresh to show.
+function M.reuse(feed: Feed, name: string, keep: boolean): boolean
+	local kept = cache.get(name)
+	if not kept or os.time() - kept.at > STALE_S then
+		return false
+	end
+	feed.asked += 1
+	feed.loading = false
+	feed.problem = nil
+	feed.name, feed.keep = name, keep
+	show_kept(feed)
+	return true
+end
+
 local function poll(feed: Feed)
 	feed.timer = tern.timer(feed.every(), function()
 		M.refresh(feed)

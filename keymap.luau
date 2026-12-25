@@ -75,12 +75,12 @@ M.ACTIONS = {
 			{ id = "go-back", key = "h" },
 			{ id = "go-forward", key = "l" },
 		},
-		on(LISTS, {
-			{ id = "open", key = "enter" },
-			{ id = "search", key = "/" },
-			{ id = "filter", key = "f" },
-			{ id = "load-more", key = "shift+l" },
-		}),
+			on(LISTS, {
+				{ id = "open", key = "enter" },
+				{ id = "search", key = "/", label = "Search loaded rows" },
+				{ id = "filter", key = "f" },
+				{ id = "load-more", key = "shift+l" },
+			}),
 		on({ "mr" }, MR),
 		on({ "mr", "issue" }, TALK),
 		on({ "mr", "pipeline" }, JOBS),
@@ -280,6 +280,15 @@ function M.help(scope: string, kind: string?): Node
 				{ id = action.id, cells = { ui.span(pretty(chord), "accent"), M.label(action) } :: { Cell } }
 			)
 		end
+	end
+	if scope == "page" and kind and table.find(LISTS, kind) then
+		table.insert(out, {
+			id = "search-syntax",
+			cells = {
+				ui.span("Search", "accent"),
+				"Loaded rows: terms AND, \"phrases\", -exclude, @user, author: label: repo: branch: status:, #id, SHA prefix",
+			} :: { Cell },
+		})
 	end
 	return ui.node("overlay", {
 		key = "keys",

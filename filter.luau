@@ -5,12 +5,16 @@
 -- label (`type::bug`) is in the group of its scope, any other is its own.
 
 local gitlab = require("./gitlab")
+local hosts = require("./hosts")
 local keymap = require("./keymap")
 local look = require("./look")
 
 local ui = tern.ui
 
 local M = {}
+
+-- The search field's node id in the page block's view: main → gl → bar → search → input.
+M.SEARCH_ID = "main.gl.bar.search.input"
 
 type Option = { id: string, group: string, kind: string, label: string }
 -- `toggled` is the highlighted option when the user just ticked it on or off.
@@ -27,8 +31,17 @@ export type Filter = {
 export type Subject = {
 	text: string,
 	project: string,
+	host: string?,
+	kind: string?, -- mr | issue | pipeline
+	id: string?,
+	url: string?,
 	labels: { gitlab.Label }?,
 	author: string?,
+	author_name: string?,
+	branch: string?,
+	status: string?,
+	statuses: { string }?,
+	sha: string?,
 	pipeline: string?, -- "none" without one, nil where there never is one
 }
 export type Describe = (item: any) -> Subject
@@ -111,12 +124,228 @@ local function accept(filter: Filter, menu: Menu, option: Option?)
 	filter.menu = nil
 end
 
-local function has_text(filter: Filter, subject: Subject): boolean
-	local text = subject.text .. " " .. gitlab.short(subject.project) .. " @" .. (subject.author or "")
-	for _, label in subject.labels or {} do
-		text ..= " " .. label.title
+local FIELDS: { [string]: boolean } = {
+	author = true,
+	label = true,
+	repo = true,
+	branch = true,
+	status = true,
+	id = true,
+	sha = true,
+}
+
+type Term = {
+	neg: boolean,
+	text: string,
+	quoted: boolean,
+	field: string?,
+	value: string?,
+	url: boolean,
+}
+
+local function trim(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or ""
+end
+
+local function is_space(c: string): boolean
+	return c == " " or c == "\t" or c == "\n" or c == "\r"
+end
+
+-- Terms separated by whitespace, with `"quoted phrases"`, leading `-`
+-- exclusions, `@author`, and known `field:value` operators.
+local function parse_terms(query: string): { Term }
+	local terms: { Term } = {}
+	local i, n = 1, #query
+	while i <= n do
+		while i <= n and is_space(string.sub(query, i, i)) do
+			i += 1
+		end
+		if i > n then
+			break
+		end
+		local neg = false
+		if string.sub(query, i, i) == "-" and i < n and not is_space(string.sub(query, i + 1, i + 1)) then
+			neg = true
+			i += 1
+		end
+		local quoted_start = string.sub(query, i, i) == "\""
+		local quoted = quoted_start
+		local in_quote = false
+		local buf: { string } = {}
+		while i <= n do
+			local c = string.sub(query, i, i)
+			if c == "\\" and i < n then
+				table.insert(buf, string.sub(query, i + 1, i + 1))
+				i += 2
+			elseif c == "\"" then
+				in_quote = not in_quote
+				quoted = true
+				i += 1
+			elseif not in_quote and is_space(c) then
+				break
+			else
+				table.insert(buf, c)
+				i += 1
+			end
+		end
+		local text = table.concat(buf)
+		if text ~= "" then
+			local field, value = nil, nil
+			if not quoted_start then
+				local name, rest = string.match(text, "^([%a][%w_]*):(.*)$")
+				if name and FIELDS[string.lower(name)] and rest ~= "" then
+					field, value = string.lower(name), rest
+				elseif string.sub(text, 1, 1) == "@" and #text > 1 then
+					field, value = "author", string.sub(text, 2)
+				end
+			end
+			if field == "author" and value then
+				value = string.gsub(value, "^@", "")
+			end
+			local url = not field and not quoted_start and string.find(text, "^https?://") ~= nil
+			table.insert(terms, { neg = neg, text = text, quoted = quoted, field = field, value = value, url = url })
+		end
 	end
-	return string.find(string.lower(text), string.lower(filter.query), 1, true) ~= nil
+	return terms
+end
+
+local function scalar_matches(subject: Subject, name: string, value: string): boolean
+	local lower = string.lower(trim(value))
+	if name == "author" then
+		local wanted = string.gsub(lower, "^@", "")
+		return (subject.author ~= nil and string.lower(subject.author) == wanted)
+			or (subject.author_name ~= nil and string.lower(subject.author_name) == wanted)
+	elseif name == "label" then
+		for _, label in subject.labels or {} do
+			if string.lower(label.title) == lower then
+				return true
+			end
+		end
+		return false
+	elseif name == "repo" then
+		return string.lower(subject.project) == lower
+			or (subject.project ~= "" and string.lower(gitlab.short(subject.project)) == lower)
+	elseif name == "branch" then
+		local wanted = string.gsub(lower, "^refs/heads/", "")
+		return subject.branch ~= nil and string.lower(subject.branch) == wanted
+	elseif name == "status" then
+		if subject.status and string.lower(subject.status) == lower then
+			return true
+		end
+		for _, one in subject.statuses or {} do
+			if string.lower(one) == lower then
+				return true
+			end
+		end
+		return false
+	elseif name == "id" then
+		local wanted = string.gsub(lower, "^[!#]", "")
+		local id = string.lower(tostring(subject.id or ""))
+		return id ~= "" and id == wanted
+	elseif name == "sha" then
+		return subject.sha ~= nil and string.lower(string.sub(subject.sha, 1, #lower)) == lower
+	end
+	return false
+end
+
+local function url_matches(subject: Subject, text: string): boolean
+	local target = hosts.web(text, subject.host)
+	if not target or target.id == "" then
+		return false
+	end
+	return subject.host == target.host
+		and subject.project == target.project
+		and subject.kind == target.kind
+		and subject.id == target.id
+end
+
+local function haystack(subject: Subject): string
+	local parts: { string } = {
+		subject.text,
+		subject.project,
+		gitlab.short(subject.project),
+		"@" .. (subject.author or ""),
+		subject.author_name or "",
+		subject.branch or "",
+		subject.status or "",
+		subject.pipeline or "",
+		subject.url or "",
+	}
+	for _, label in subject.labels or {} do
+		table.insert(parts, label.title)
+	end
+	for _, one in subject.statuses or {} do
+		table.insert(parts, one)
+	end
+	return string.lower(table.concat(parts, " "))
+end
+
+local function matches_terms(terms: { Term }, subject: Subject): boolean
+	local text: string? = nil
+	for _, term in terms do
+		local matched: boolean
+		if term.field and term.value then
+			matched = scalar_matches(subject, term.field, term.value)
+		elseif term.url then
+			matched = url_matches(subject, term.text)
+		else
+			text = text or haystack(subject)
+			matched = string.find(text, string.lower(term.text), 1, true) ~= nil
+		end
+		if term.neg then
+			if matched then
+				return false
+			end
+		elseif not matched then
+			return false
+		end
+	end
+	return true
+end
+
+-- Whether an ordinary plain text query can be sent to GitLab unchanged.
+function M.plain(query: string): boolean
+	local text = trim(query)
+	if text == "" then
+		return true
+	end
+	local terms = parse_terms(text)
+	if #terms == 0 then
+		return true
+	end
+	if #terms > 1 then
+		return false
+	end
+	for _, term in terms do
+		if term.neg or term.quoted or term.field or term.url then
+			return false
+		end
+	end
+	return true
+end
+
+-- One ordinary positive term for GitLab's search: operators are never sent as
+-- text, and multi-term AND is checked against the loaded rows instead of
+-- relying on the server's phrase matching.
+function M.search_text(query: string): string?
+	local text = trim(query)
+	if text == "" then
+		return nil
+	end
+	local best: string? = nil
+	for _, term in parse_terms(text) do
+		if not term.neg and not term.quoted and not term.field and not term.url then
+			if not best or #term.text > #best then
+				best = term.text
+			end
+		end
+	end
+	return best
+end
+
+-- Whether `query` has operators that a project's server text search cannot take.
+function M.local_query(query: string): boolean
+	return trim(query) ~= "" and not M.plain(query)
 end
 
 -- The picked groups `options` has no choice of.
@@ -158,9 +387,10 @@ function M.apply(filter: Filter, items: { any }, describe: Describe, found: bool
 		return items
 	end
 	local out = {}
+	local terms = parse_terms(filter.query)
 	for _, item in items do
 		local subject = describe(item)
-		if (found or has_text(filter, subject)) and next(misses(filter, options_of(subject))) == nil then
+		if (found or matches_terms(terms, subject)) and next(misses(filter, options_of(subject))) == nil then
 			table.insert(out, item)
 		end
 	end
@@ -194,10 +424,11 @@ local function choices(
 	local known: { [string]: Option } = {}
 	local having: { [string]: number } = {}
 	local counts: { [string]: number } = {}
+	local terms = parse_terms(filter.query)
 	for _, item in items do
 		local subject = describe(item)
 		local options = options_of(subject)
-		local missing = if has_text(filter, subject) then misses(filter, options) else nil
+		local missing = if matches_terms(terms, subject) then misses(filter, options) else nil
 		local first = missing and next(missing)
 		local only = if missing and first and next(missing, first) == nil then first else nil
 		for _, option in options do
@@ -371,7 +602,7 @@ end
 local function focus(filter: Filter, cx: BlockCx, on: boolean)
 	filter.typing = on
 	cx:render()
-	cx:frame({ { "focus", if on then "search" else tern.json.null } })
+	cx:frame({ { "focus", if on then M.SEARCH_ID else tern.json.null } })
 end
 
 -- Does action `id` of the keymap; false when it is not the filter's.
@@ -443,13 +674,13 @@ end
 -- True when `ev` was the filter's.
 function M.event(filter: Filter, ev: UiEvent, items: { any }, describe: Describe, cx: BlockCx): boolean
 	local menu = filter.menu
-	if ev.ev == "focus" and ev.id == "search" then
+	if ev.ev == "focus" and ev.id == M.SEARCH_ID then
 		focus(filter, cx, true)
 	elseif menu and ev.id == "layer.filter" then
 		menu_event(filter, menu, ev, items, describe)
 	elseif ev.ev ~= "action" then
 		return false
-	elseif ev.id == "search" and ev.act == "clear" then
+	elseif ev.id == M.SEARCH_ID and ev.act == "clear" then
 		filter.query = ""
 	elseif ev.act == "filter" then
 		open_menu(filter)
@@ -468,7 +699,7 @@ function M.tools(filter: Filter, placeholder: string, scope: string): { Node }
 	return {
 		look.box("gl-search", {
 			ui.node("input", {
-				id = "search",
+				key = "input",
 				text = filter.query,
 				cursor = utf8.len(filter.query),
 				placeholder = placeholder,

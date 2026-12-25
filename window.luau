@@ -374,6 +374,110 @@ tern.command({
 	end),
 })
 
+-- The project a direct-navigation command acts on: the focused GitLab block's
+-- explicit scope, else the focused folder's repository (nested folders work:
+-- git finds the root). A missing project is reported before asking for an id.
+local function with_project(cx: WindowCx, with: (cx: WindowCx, host: string, project: string) -> ())
+	local focused = pane_at(cx, cx.session:focused())
+	local function missing(now: WindowCx)
+		now:toast(
+			"info",
+			"No GitLab project here",
+			if focused and focused.block == "gitlab.page"
+				then "Open a project in this GitLab block first."
+				else "Focus a folder in a GitLab repository."
+		)
+	end
+	local function from_cwd(now: WindowCx)
+		local cwd = focused_cwd(now)
+		if not cwd then
+			missing(now)
+			return
+		end
+		local known = answers[cwd]
+		if known and known.host and known.project then
+			with(now, known.host, known.project)
+			return
+		end
+		repository(cwd, function(found, after)
+			if found.host and found.project then
+				with(after, found.host, found.project)
+			else
+				missing(after)
+			end
+		end)
+	end
+	if focused and focused.block == "gitlab.page" then
+		cx.hosts:send(nil, { pane = focused.pane, get = "scope" }):next(function(scope, err, now)
+			if not now then
+				return
+			end
+			if not err and scope and scope.host and scope.project and scope.project ~= "" then
+				with(now, scope.host, scope.project)
+			else
+				from_cwd(now)
+			end
+		end)
+	else
+		from_cwd(cx)
+	end
+end
+
+local function id_number(text: string?, mark: string): string?
+	local seen, digits = string.match(text or "", "^%s*([!#~]?)%s*(%d+)%s*$")
+	if not digits or (seen ~= "" and seen ~= mark) or #digits > 15 then
+		return nil
+	end
+	local n = tonumber(digits)
+	if not n or n < 1 then
+		return nil
+	end
+	return tostring(math.floor(n))
+end
+
+local function by_id(
+	kind: string,
+	id: string,
+	title: string,
+	icon: string,
+	invalid: string,
+	mark: string,
+	example: string
+)
+	tern.command({
+		id = id,
+		title = title,
+		icon = icon,
+		run = function(cx: WindowCx)
+			with_project(cx, function(now, host, project)
+				now:prompt({
+					placeholder = example .. " in " .. project,
+					icon = icon,
+					action = "open",
+				}):next(function(text, _err, after)
+					if not text or not after then
+						return
+					end
+					local number = id_number(text, mark)
+					if not number then
+						after:toast("error", invalid, "For example, " .. example .. ".")
+						return
+					end
+					show_detail(
+						after,
+						{ kind = kind, host = host, project = project, id = number, tab = nil },
+						"tab"
+					)
+				end)
+			end)
+		end,
+	})
+end
+
+by_id("mr", "mr_by_id", "Open merge request by number…", "pull", "Enter a merge request number", "!", "!2614")
+by_id("issue", "issue_by_id", "Open issue by number…", "issue", "Enter an issue number", "#", "#42")
+by_id("pipeline", "pipeline_by_id", "Open pipeline by ID…", "run", "Enter a pipeline ID", "#", "#68640")
+
 -- The actions of the blocks, as commands. They have no default chords: one
 -- would take its letter away from the text typed in a block. The blocks know
 -- their own keys, these are for the palette and for the user's chords.

@@ -1,7 +1,7 @@
 schema = 1
 id = "gitlab"
 name = "GitLab"
-version = "0.8.0"
+version = "0.9.0"
 description = "Merge requests, issues, pipelines and ovnfs checkouts, on gitlab.com and your own GitLab."
 icon = "merge"
 host = "host.luau"

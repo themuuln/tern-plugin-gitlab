@@ -21,7 +21,14 @@ local RECOUNT_S = 10
 local PAGE = 30
 local MOST = 100 -- what GitLab gives at once
 
-type Answer = { items: { any }, counts: { [string]: number }?, more: string? }
+type Answer = {
+	items: { any },
+	counts: { [string]: number }?,
+	more: string?,
+	query: string?, -- the field query this answer was asked for
+	searched: string?, -- the ordinary text sent to GitLab, nil when local
+	exact: boolean?,
+}
 
 export type State = {
 	cx: BlockCx,
@@ -35,7 +42,9 @@ export type State = {
 	source: string, -- "" for all
 	items: { any },
 	shown: { any }, -- `items` through the filter
-	query: string, -- the text GitLab has searched `items` for
+	query: string, -- the ordinary text GitLab has searched `items` for
+	answer_query: string?, -- the search field query the items answered
+	answer_exact: boolean?, -- the items came from one exact IID/URL lookup
 	counts: { [string]: number },
 	counted: string, -- the filter `counts` is of
 	counted_at: number,
@@ -47,6 +56,8 @@ export type State = {
 	feed: feed.Feed,
 	pause: TimerHandle?,
 }
+
+local local_loaded: (State) -> boolean
 
 -- By kind: the tabs of a project's list and of one's own.
 local TABS: { [string]: { { string } } } = {
@@ -70,7 +81,7 @@ M.TITLES = { mrs = "Merge requests", issues = "Issues", pipelines = "Pipelines" 
 local function tabs_of(state: State): { { any } }
 	local out: { { any } } = {}
 	for _, tab in (if state.personal then OWN_TABS else TABS)[state.target.kind] do
-		table.insert(out, { tab[1], tab[2], state.counts[tab[1]] })
+		table.insert(out, { tab[1], tab[2], if local_loaded(state) then nil else state.counts[tab[1]] })
 	end
 	return out
 end
@@ -79,6 +90,7 @@ end
 
 local ARGS = "search: $s, %s: $l, authorUsername: $a"
 local LIST = "first: $n, after: $after) { pageInfo { hasNextPage endCursor } nodes { ...%s } }"
+local TARGET_KINDS: { [string]: string } = { mrs = "mr", issues = "issue", pipelines = "pipeline" }
 
 local function mr_query(state: string): string
 	local args = string.format(ARGS, "labels")
@@ -209,13 +221,158 @@ local function whoami(host: string, done: (me: string?, err: string?) -> ())
 	end)
 end
 
+-- A query that names one IID exactly: bare digits, or the kind's own prefix
+-- (`!` for merge requests, `#` for issues and pipelines).
+local function id_of(kind: string, query: string): string?
+	if kind ~= "mrs" and kind ~= "issues" and kind ~= "pipelines" then
+		return nil
+	end
+	local mark = if kind == "mrs" then "!" else "#"
+	local seen, digits = string.match(query, "^%s*([!#]?)%s*(%d+)%s*$")
+	if not digits or (seen ~= "" and seen ~= mark) or #digits > 15 then
+		return nil
+	end
+	local n = tonumber(digits)
+	if not n or n < 1 then
+		return nil
+	end
+	return tostring(math.floor(n))
+end
+
+local function trimmed(text: string): string
+	return string.match(text, "^%s*(.-)%s*$") or ""
+end
+
+-- A pasted detail URL only names a lookup in this list when its host, project
+-- and kind are the ones this list shows.
+local function url_id(state: State): string?
+	if state.personal then
+		return nil
+	end
+	local text = trimmed(state.filter.query)
+	if not string.find(text, "^https?://") then
+		return nil
+	end
+	local target = hosts.web(text, state.target.host)
+	if not target or target.id == "" then
+		return nil
+	end
+	if target.host ~= state.target.host or target.project ~= state.target.project
+		or target.kind ~= TARGET_KINDS[state.target.kind]
+	then
+		return nil
+	end
+	return target.id
+end
+
+local function exact_id(state: State): string?
+	if state.personal then
+		return nil
+	end
+	return url_id(state) or id_of(state.target.kind, state.filter.query)
+end
+
+local function personal_id(state: State): string?
+	if not state.personal then
+		return nil
+	end
+	return id_of(state.target.kind, state.filter.query)
+end
+
+local function server_search(state: State): string?
+	if state.personal or state.target.kind == "pipelines" or exact_id(state) then
+		return nil
+	end
+	return filter.search_text(state.filter.query)
+end
+
+local_loaded = function(state: State): boolean
+	local q = state.filter.query
+	if q == "" then
+		return false
+	end
+	if state.answer_exact and state.answer_query == q then
+		return false
+	end
+	if state.target.kind == "pipelines" or state.personal then
+		return true
+	end
+	return filter.local_query(q) or exact_id(state) ~= nil
+end
+
 -- Reads `n` rows from `after` on.
 local function ask(state: State, n: number, after: string?, done: (answer: Answer?, err: string?) -> ())
 	local kind, tab, host = state.target.kind, state.tab, state.target.host
+	local requested = state.filter.query
+	local function finish(answer: Answer?, err: string?)
+		if answer then
+			answer.query = requested
+		end
+		done(answer, err)
+	end
 	if state.personal and kind == "pipelines" then
-		own_pipelines(state, done)
+		own_pipelines(state, function(answer, err)
+			finish(answer, err)
+		end)
 		return
 	end
+	local iid = exact_id(state)
+	if iid then
+		local function reply(answer: Answer?, err: string?)
+			if answer then
+				answer.exact = true
+			end
+			finish(answer, err)
+		end
+		if kind == "pipelines" then
+			gitlab.graphql(
+				host,
+				gitlab.PIPELINE_LOOKUP,
+				{ p = state.target.project, id = "gid://gitlab/Ci::Pipeline/" .. iid },
+				function(data, err)
+					if err then
+						reply(nil, err)
+						return
+					end
+					if not (data and data.project) then
+						reply(nil, gitlab.missing(host, data, "pipeline"))
+						return
+					end
+					local node = data.project.pipeline
+					local items: { any } = {}
+					if node then
+						table.insert(items, gitlab.to_pipeline(host, node))
+					end
+					reply({ items = items, counts = nil, more = nil, searched = nil }, nil)
+				end
+			)
+			return
+		end
+		local singular = if kind == "mrs"
+			then "query($p: ID!, $iid: String!) { project(fullPath: $p) { mergeRequest(iid: $iid) { ...D } } } "
+				.. gitlab.DETAILS
+			else "query($p: ID!, $iid: String!) { project(fullPath: $p) { issue(iid: $iid) { ...I } } } "
+				.. gitlab.ISSUE
+		gitlab.graphql(host, singular, { p = state.target.project, iid = iid }, function(data, err)
+			if err then
+				reply(nil, err)
+				return
+			end
+			if not (data and data.project) then
+				reply(nil, gitlab.missing(host, data, "project"))
+				return
+			end
+			local node = if kind == "mrs" then data.project.mergeRequest else data.project.issue
+			local items: { any } = {}
+			if node then
+				table.insert(items, if kind == "mrs" then gitlab.to_mr(host, node) else gitlab.to_issue(host, node))
+			end
+			reply({ items = items, counts = nil, more = nil, searched = nil }, nil)
+		end)
+		return
+	end
+	local searched = server_search(state)
+	local personal = personal_id(state)
 	local query: string
 	local variables: { [string]: any } = { p = none_if_empty(state.target.project), n = n, after = after }
 	if kind == "pipelines" then
@@ -224,7 +381,7 @@ local function ask(state: State, n: number, after: string?, done: (answer: Answe
 		variables.user = none_if_empty(state.fields.user)
 		variables.source = none_if_empty(state.source)
 	else
-		variables.s = none_if_empty(state.filter.query)
+		variables.s = searched
 		if not state.personal then
 			query = if kind == "mrs" then mr_query(tab) else issue_query(tab)
 			variables.l = names(filter.alone(state.filter, "label"))
@@ -236,7 +393,7 @@ local function ask(state: State, n: number, after: string?, done: (answer: Answe
 	local function send()
 		gitlab.graphql(host, query, variables, function(data, err)
 			if err then
-				done(nil, err)
+				finish(nil, err)
 				return
 			end
 			local from = if not state.personal
@@ -245,7 +402,7 @@ local function ask(state: State, n: number, after: string?, done: (answer: Answe
 				elseif kind == "mrs" then data.currentUser
 				else data
 			if not from then
-				done(nil, if state.personal then gitlab.signed_out(host) else gitlab.missing(host, data, "project"))
+				finish(nil, if state.personal then gitlab.signed_out(host) else gitlab.missing(host, data, "project"))
 				return
 			end
 			local convert: (host: string, node: any) -> any = if kind == "mrs"
@@ -264,7 +421,7 @@ local function ask(state: State, n: number, after: string?, done: (answer: Answe
 				end
 			end
 			local page = from.list.pageInfo
-			done({ items = items, counts = counts, more = if page.hasNextPage then page.endCursor else nil }, nil)
+			finish({ items = items, counts = counts, more = if page.hasNextPage then page.endCursor else nil, searched = searched }, nil)
 		end)
 	end
 	if state.personal and kind == "issues" then
@@ -273,7 +430,7 @@ local function ask(state: State, n: number, after: string?, done: (answer: Answe
 				variables.me = me
 				send()
 			else
-				done(nil, err)
+				finish(nil, err)
 			end
 		end)
 	else
@@ -284,7 +441,13 @@ end
 -- The question the state asks, and whether to keep its answer.
 local function question(state: State): (string, boolean)
 	local to = state.target
-	local asked: { string } = { state.filter.query, state.fields.ref, state.fields.user, state.source }
+	local asked: { string } = {
+		exact_id(state) or "",
+		server_search(state) or "",
+		state.fields.ref,
+		state.fields.user,
+		state.source,
+	}
 	if not state.personal then
 		table.insert(asked, table.concat(filter.alone(state.filter, "label"), ","))
 		table.insert(asked, table.concat(filter.alone(state.filter, "author"), ","))
@@ -296,24 +459,72 @@ end
 local function describe(item: any): filter.Subject
 	if item.branch then
 		local mr: gitlab.Mr = item
+		local pipeline = mr.pipeline or "none"
+		local statuses: { string } = { mr.state, pipeline }
+		if mr.state == "opened" then
+			table.insert(statuses, "open")
+		end
+		if mr.draft then
+			table.insert(statuses, "draft")
+		end
+		if mr.approved then
+			table.insert(statuses, "approved")
+		end
 		return {
-			text = "!" .. mr.iid .. " " .. mr.title .. " " .. mr.branch,
+			text = "!" .. mr.iid .. " " .. mr.title .. " " .. mr.branch .. " " .. mr.state .. " " .. pipeline,
 			project = mr.project,
+			host = mr.host,
+			kind = "mr",
+			id = mr.iid,
+			url = mr.url,
 			labels = mr.labels,
 			author = mr.author,
-			pipeline = mr.pipeline or "none",
+			branch = mr.branch,
+			status = mr.state,
+			statuses = statuses,
+			pipeline = pipeline,
 		}
 	elseif item.labels then
 		local issue: gitlab.Issue = item
+		local statuses: { string } = { issue.state }
+		if issue.state == "opened" then
+			table.insert(statuses, "open")
+		end
 		return {
-			text = "#" .. issue.iid .. " " .. issue.title,
+			text = "#" .. issue.iid .. " " .. issue.title .. " " .. issue.state,
 			project = issue.project,
+			host = issue.host,
+			kind = "issue",
+			id = issue.iid,
+			url = issue.url,
 			labels = issue.labels,
 			author = issue.author,
+			status = issue.state,
+			statuses = statuses,
 		}
 	end
 	local pipeline: gitlab.Pipeline = item
-	return { text = pipeline.title .. " " .. pipeline.ref, project = pipeline.project }
+	local username = if pipeline.user then pipeline.user.username else nil
+	local name = if pipeline.user then pipeline.user.name else nil
+	local statuses: { string } = { pipeline.status, string.lower(gitlab.pipeline_text(pipeline.status)) }
+	return {
+		text = "#" .. pipeline.id .. " " .. pipeline.title .. " " .. pipeline.ref .. " " .. pipeline.sha_full .. " " .. pipeline.status .. " " .. pipeline.source
+			.. (if username then " " .. username else "")
+			.. (if name then " " .. name else "")
+			.. (if pipeline.mr then " !" .. pipeline.mr else ""),
+		project = pipeline.project,
+		host = pipeline.host,
+		kind = "pipeline",
+		id = pipeline.id,
+		url = pipeline.url,
+		author = username,
+		author_name = name,
+		branch = pipeline.ref,
+		status = pipeline.status,
+		statuses = statuses,
+		sha = pipeline.sha_full,
+		pipeline = pipeline.status,
+	}
 end
 
 local function pooled(state: State): { any }
@@ -328,7 +539,39 @@ local RUNNING = { "running", "pending", "created", "preparing", "waiting_for_res
 
 local function refilter(state: State)
 	local was = rows.index(state.shown, state.cursor)
-	local items = filter.apply(state.filter, state.items, describe, state.query == state.filter.query)
+	local iid = personal_id(state)
+	local query = state.filter.query
+	local exact_now = state.answer_exact == true and state.answer_query == query
+	local found = not exact_now
+		and query ~= ""
+		and filter.plain(query)
+		and state.query ~= ""
+		and state.query == trimmed(query)
+	local items: { any }
+	if iid then
+		local picked = filter.apply(
+			{ picks = state.filter.picks, query = "", typing = false, menu = nil },
+			state.items,
+			describe,
+			false
+		)
+		items = {}
+		for _, item in picked do
+			local value = if state.target.kind == "pipelines" then item.id else item.iid
+			if tostring(value or "") == iid then
+				table.insert(items, item)
+			end
+		end
+	elseif exact_now then
+		items = filter.apply(
+			{ picks = state.filter.picks, query = "", typing = false, menu = nil },
+			state.items,
+			describe,
+			true
+		)
+	else
+		items = filter.apply(state.filter, state.items, describe, found)
+	end
 	local out: { any } = {}
 	if state.personal and state.target.kind == "mrs" then
 		for _, stage in gitlab.STAGES do
@@ -356,7 +599,9 @@ local function take(state: State, answer: Answer)
 	state.items = answer.items
 	state.counts = answer.counts or state.counts
 	state.more = answer.more
-	state.query = state.filter.query
+	state.query = answer.searched or ""
+	state.answer_query = answer.query or state.filter.query
+	state.answer_exact = answer.exact == true
 	for _, item in answer.items do
 		state.pool[item.key] = item
 	end
@@ -366,12 +611,12 @@ end
 -- Counts what the filter leaves in each tab of a project's list.
 local function count(state: State)
 	local to = state.target
-	if state.personal or to.kind == "pipelines" then
+	if state.personal or to.kind == "pipelines" or exact_id(state) or filter.local_query(state.filter.query) then
 		return
 	end
 	local labels = names(filter.alone(state.filter, "label"))
 	local author = filter.alone(state.filter, "author")[1]
-	local search = none_if_empty(state.filter.query)
+	local search = filter.search_text(state.filter.query)
 	local plain = not labels and not author and not search
 	local of = table.concat({ search or "", author or "", table.concat(labels or {}, ",") }, "\n")
 	if state.counted == of and os.time() - state.counted_at < RECOUNT_S then
@@ -411,6 +656,9 @@ local function turn(state: State)
 	local name, keep = question(state)
 	if name ~= state.feed.name then
 		state.growing = false
+		if keep and feed.reuse(state.feed, name, keep) then
+			return
+		end
 		feed.turn(state.feed, name, keep)
 	end
 end
@@ -485,6 +733,8 @@ function M.open(cx: BlockCx, target: hosts.Target, shell: desk.Shell, saved: any
 		items = {},
 		shown = {},
 		query = "",
+		answer_query = nil,
+		answer_exact = false,
 		counts = {},
 		counted = "\0",
 		counted_at = 0,
@@ -623,7 +873,7 @@ end
 local function focus_field(state: State, field: string?)
 	state.field = field
 	state.cx:render()
-	state.cx:frame({ { "focus", field or tern.json.null } })
+	state.cx:frame({ { "focus", if field then "main.gl.bar." .. field .. ".input" else tern.json.null } })
 end
 
 -- Does action `id` of the keymap, to the row `key` or the one at the cursor.
@@ -636,10 +886,8 @@ function M.press(state: State, id: string, key: string?): boolean
 		show_tab(state, rows.next_tab(tabs_of(state), state.tab, if id == "next-tab" then 1 else -1))
 	elseif id == "load-more" then
 		grow(state)
-	elseif state.target.kind == "pipelines" and (id == "search" or id == "filter") then
-		if not state.personal then
-			focus_field(state, if id == "search" then "ref" else "user")
-		end
+	elseif state.target.kind == "pipelines" and id == "filter" and not state.personal then
+		focus_field(state, "user")
 	elseif filter.press(state.filter, id, cx) then
 		return true
 	elseif not item then
@@ -711,10 +959,12 @@ function M.key(state: State, key: Key): boolean
 end
 
 function M.event(state: State, ev: UiEvent): boolean
-	if ev.ev == "focus" and (ev.id == "ref" or ev.id == "user") then
-		focus_field(state, ev.id)
-	elseif ev.ev == "action" and (ev.id == "ref" or ev.id == "user") and ev.act == "clear" then
-		state.fields[ev.id :: string] = ""
+	local field = string.match(ev.id or "", "^main%.gl%.bar%.(ref)%.input$")
+		or string.match(ev.id or "", "^main%.gl%.bar%.(user)%.input$")
+	if ev.ev == "focus" and field then
+		focus_field(state, field)
+	elseif ev.ev == "action" and field and ev.act == "clear" then
+		state.fields[field] = ""
 		turn(state)
 	elseif filter.event(state.filter, ev, pooled(state), describe, state.cx) then
 		refilter(state)
@@ -879,7 +1129,7 @@ local function input(state: State, id: string, placeholder: string, icon: string
 	local text = state.fields[id]
 	return look.box("gl-field", {
 		ui.node("input", {
-			id = id,
+			key = "input",
 			text = text,
 			cursor = utf8.len(text),
 			placeholder = placeholder,
@@ -891,11 +1141,10 @@ end
 
 local function bar(state: State): Node
 	local children: { Node } = { look.segmented(tabs_of(state), state.tab, "tab") }
-	if state.target.kind ~= "pipelines" then
-		for _, node in filter.tools(state.filter, "Search " .. NOUNS[state.target.kind], "page") do
-			table.insert(children, node)
-		end
-	elseif not state.personal then
+	for _, node in filter.tools(state.filter, "Search " .. NOUNS[state.target.kind], "page") do
+		table.insert(children, node)
+	end
+	if state.target.kind == "pipelines" and not state.personal then
 		table.insert(children, input(state, "ref", "Branch or tag", "branch"))
 		table.insert(children, input(state, "user", "Username", "user"))
 	end
@@ -913,20 +1162,14 @@ local function list(state: State): Node
 		if not problem then
 			table.insert(out, look.loading(8))
 		end
-	elseif #state.shown == 0 then
-		local narrowed = filter.active(state.filter) or state.source .. state.fields.ref .. state.fields.user ~= ""
-		table.insert(
-			out,
-			look.nothing(
-				ICONS[kind],
-				"No " .. NOUNS[kind],
-				if narrowed
-					then "Nothing matches the filter."
-					elseif state.tab == "review" then "Nothing waits for your review."
-					else nil
-			)
-		)
-	end
+		elseif #state.shown == 0 then
+			local narrowed = filter.active(state.filter) or state.source .. state.fields.ref .. state.fields.user ~= ""
+			local reason = if narrowed
+				then "Nothing matches the filter." .. (if local_loaded(state) then " Searched " .. #state.items .. " loaded rows." else "")
+				elseif state.tab == "review" then "Nothing waits for your review."
+				else nil
+			table.insert(out, look.nothing(ICONS[kind], "No " .. NOUNS[kind], reason))
+		end
 	local grouped = state.personal and kind == "mrs"
 	local counts: { [string]: number } = {}
 	if grouped then
@@ -955,18 +1198,23 @@ local function list(state: State): Node
 		end
 		table.insert(out, ROWS[kind](state, i))
 	end
-	if state.more and #state.shown > 0 then
+	local foot: { Node } = {}
+	if local_loaded(state) then
+		table.insert(foot, look.text("gl-t", "Searched " .. #state.items .. " loaded rows"))
+	end
+	if state.more then
 		table.insert(
-			out,
-			look.box("gl-foot", {
-				ui.button(if state.growing then "Loading…" else "Load more", {
-					size = "sm",
-					disabled = state.growing,
-					keys = keymap.caps("page", "load-more"),
-					actions = { click = "load-more" },
-				}),
-			}, { key = "more" })
+			foot,
+			ui.button(if state.growing then "Loading…" else "Load more", {
+				size = "sm",
+				disabled = state.growing,
+				keys = keymap.caps("page", "load-more"),
+				actions = { click = "load-more" },
+			})
 		)
+	end
+	if #foot > 0 then
+		table.insert(out, look.box("gl-foot", foot, { key = if state.more then "more" else "scope" }))
 	end
 	return look.box("gl-rows", out, { key = "rows" })
 end

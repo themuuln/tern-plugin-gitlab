@@ -40,6 +40,14 @@ define("checkouts", checkouts :: any)
 -- and where a page is to go.
 tern.on("message", function(ev: HostMessage)
 	local message = ev.data
+	if message.get == "scope" then
+		local one = live[message.pane]
+		if one and one.scope == "page" then
+			local target = page.target(one.state)
+			return { kind = target.kind, host = target.host, project = target.project, id = target.id }
+		end
+		return { kind = "", host = "", project = "", id = "" }
+	end
 	keymap.set_chords(message.chords)
 	local one = live[message.pane]
 	if not one then

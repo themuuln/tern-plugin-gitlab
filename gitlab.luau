@@ -82,6 +82,7 @@ export type Pipeline = {
 	source: string,
 	ref: string,
 	sha: string,
+	sha_full: string,
 	user: User?,
 	created: number,
 	duration: number?,
@@ -116,6 +117,10 @@ fragment P on Pipeline {
   id status path source ref sha createdAt duration commitTitle
   project { fullPath webUrl } user { username name } mergeRequest { iid title }
 }]]
+
+M.PIPELINE_LOOKUP = [[
+query($p: ID!, $id: CiPipelineID!) { project(fullPath: $p) { webUrl pipeline(id: $id) { ...P } } currentUser { username } }
+]] .. M.PIPELINE
 
 function M.first_lines(text: string, n: number): string
 	local out: { string } = {}
@@ -429,6 +434,7 @@ function M.to_pipeline(host: string, node: any): Pipeline
 		source = node.source or "",
 		ref = if string.find(ref, "^refs/merge%-requests/") then "" else ref,
 		sha = string.sub(node.sha or "", 1, 8),
+		sha_full = node.sha or "",
 		user = node.user,
 		created = M.epoch(node.createdAt),
 		duration = node.duration,

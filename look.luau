@@ -145,7 +145,7 @@ end
 
 -- Choices joined in one control: `{id, label, count?}`, a click sends `act`
 -- with the id.
-function M.segmented(tabs: { { any } }, current: string, act: string): Node
+function M.segmented(tabs: { { any } }, current: string, act: string, key: string?): Node
 	local out: { Node } = {}
 	for _, tab in tabs do
 		table.insert(
@@ -161,7 +161,7 @@ function M.segmented(tabs: { { any } }, current: string, act: string): Node
 			)
 		)
 	end
-	return M.box("gl-segs", out, { key = "segs", attrs = { role = "tablist" } })
+	return M.box("gl-segs", out, { key = key or "segs", attrs = { role = "tablist" } })
 end
 
 -- What went wrong, with the way out when signing in to `host` is one.

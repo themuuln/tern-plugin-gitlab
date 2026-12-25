@@ -173,12 +173,13 @@ local TABS: { [string]: string } = {
 	["/pipelines"] = "jobs",
 }
 
--- What a web address on a host the user is signed in to names. Nil for what
--- the block has no page of (a file, a filtered list, `.diff`).
-function M.web(url: string): Target?
+-- What a web address on a host the user is signed in to names, or on
+-- `current_host` when searching that host. Nil for what the block has no page
+-- of (a file, a filtered list, `.diff`).
+function M.web(url: string, current_host: string?): Target?
 	local authority, path = string.match(url, "^https?://([^/]+)/(.+)$")
 	local host = authority and host_at(authority)
-	if not host or not path or not host.signed_in then
+	if not host or not path or (not host.signed_in and host.name ~= current_host) then
 		return nil
 	end
 	local project, what, rest = string.match(below(host, path), "^(.-)/%-/([%l_]+)(.*)$")

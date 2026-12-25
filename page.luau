@@ -63,7 +63,9 @@ local VIEWS: { [string]: View } = {
 local LIST_OF: { [string]: string } = { mr = "mrs", issue = "issues", pipeline = "pipelines" }
 local LIST_ACTIONS: { [string]: string } =
 	{ ["list-merge-requests"] = "mrs", ["list-issues"] = "issues", ["list-pipelines"] = "pipelines" }
-local LIST_ICONS = { mrs = "merge", issues = "info", pipelines = "activity" }
+local function is_list(kind: string): boolean
+	return kind == "mrs" or kind == "issues" or kind == "pipelines"
+end
 
 local M = {}
 
@@ -367,15 +369,8 @@ local function crumbs(state: State): { Node }
 	local group, name = string.match(to.project, "^(.*/)([^/]+)$")
 	local kind = LIST_OF[to.kind] or to.kind
 	local kinds: { any } = {}
-	for _, id in { "list-merge-requests", "list-issues", "list-pipelines" } do
-		local list = LIST_ACTIONS[id]
-		table.insert(kinds, {
-			id = id,
-			label = lists.TITLES[list],
-			icon = (LIST_ICONS :: any)[list],
-			checked = list == kind,
-			keys = keymap.caps("page", id),
-		})
+	for _, list in { "mrs", "issues", "pipelines" } do
+		table.insert(kinds, { list, lists.TITLES[list] })
 	end
 	return look.some(
 		look.box("gl-crumb", {
@@ -388,13 +383,7 @@ local function crumbs(state: State): { Node }
 			actions = { click = "go-to-project" },
 		}),
 		look.text("gl-crumb-s", "›"),
-		ui.node("menu", {
-			key = "kind",
-			text = lists.TITLES[kind],
-			trigger = "quiet",
-			caret = true,
-			items = kinds,
-		}),
+		look.segmented(kinds, kind, "list-kind", "kinds"),
 		if to.id ~= "" then look.text("gl-crumb-s", "›") else nil,
 		if to.id ~= "" then look.text("gl-crumb-i", (if to.kind == "mr" then "!" else "#") .. to.id) else nil
 	)
@@ -410,7 +399,7 @@ local function toolbar(state: State): Node
 			look.tool("back", keymap.tip("page", "go-back", "Back"), "go-back", state.at == 1),
 			look.tool("chev-r", keymap.tip("page", "go-forward", "Forward"), "go-forward", state.at == #state.visits),
 		}),
-		look.box("gl-crumbs", crumbs(state)),
+		look.box("gl-crumbs", crumbs(state), { key = "crumbs" }),
 		look.box("gl-sp"),
 		look.text("gl-host", now.target.host),
 		look.box(if of.loading then "gl-reload busy" else "gl-reload", {
@@ -431,6 +420,32 @@ function M.typing(state: State): boolean
 	return state.jump ~= nil or now.view.typing(now.state)
 end
 
+-- Switching between a project's merge requests, issues and pipelines keeps
+-- the same project and replaces a list page in place; the back history comes
+-- back from a detail page instead.
+local function switch_list(state: State, kind: string)
+	if not is_list(kind) then
+		return
+	end
+	local now = current(state)
+	if now.target.kind == kind then
+		return
+	end
+	local target = list_target(kind, now.target.host, now.target.project)
+	if is_list(now.target.kind) then
+		feed.sleep(now.state.feed)
+		if state.at < #state.visits then
+			drop(state, state.at + 1, #state.visits)
+		end
+		drop(state, state.at, state.at)
+		state.visits[state.at] = visit(state, target, nil)
+		state.cx:render()
+		state.cx:frame({ { "scroll", "main", "start" } })
+	else
+		go(state, target)
+	end
+end
+
 local function press(state: State, id: string, key: string?): boolean
 	local now = current(state)
 	if id == "help" then
@@ -442,7 +457,7 @@ local function press(state: State, id: string, key: string?): boolean
 	elseif id == "go-to-project" then
 		open_goto(state)
 	elseif LIST_ACTIONS[id] then
-		go(state, list_target(LIST_ACTIONS[id], now.target.host, now.target.project))
+		switch_list(state, (LIST_ACTIONS :: any)[id])
 	elseif now.view.press(now.state, id, key) then
 		return true
 	elseif id == "open-in-browser" then
@@ -466,6 +481,10 @@ function M.go(state: State, target: hosts.Target)
 	go(state, target)
 end
 
+function M.target(state: State): hosts.Target
+	return current(state).target
+end
+
 local function target_from(args: { string }): hosts.Target
 	local kind, host = args[1] or "", args[2] or ""
 	return {
@@ -475,6 +494,31 @@ local function target_from(args: { string }): hosts.Target
 		id = args[4] or "",
 		tab = if args[5] ~= "" then args[5] else nil,
 	}
+end
+
+-- A new block opened without an explicit target (from the palette or a new
+-- pane) starts on the focused folder's GitLab project when it is one.
+local function detect_repo(state: State)
+	local cwd = state.cx.cwd
+	if not cwd or cwd == "" then
+		return
+	end
+	local script = 'git -C "$1" config --get remote.origin.url'
+	gitlab.run("/bin/sh", { "-c", script, "sh", cwd }, { timeout_ms = 10000 }, function(result)
+		if state.closed or result.status ~= 0 then
+			return
+		end
+		local url = string.match(result.stdout, "^[^\r\n]+") or ""
+		local host, project = hosts.remote(url)
+		if not host or not project or project == "" then
+			return
+		end
+		local first = state.visits[1] and state.visits[1].target
+		if state.at ~= 1 or #state.visits ~= 1 or not first or first.kind ~= "mrs" or first.id ~= "" or first.project ~= "" then
+			return
+		end
+		go(state, { kind = "mrs", host = host, project = project, id = "", tab = nil })
+	end)
 end
 
 M.block = {
@@ -494,6 +538,9 @@ M.block = {
 		}
 		local target = if kept then kept else target_from(args)
 		state.visits[1] = visit(state, target, if kept then saved.view else nil)
+		if not kept and #args == 0 then
+			detect_repo(state)
+		end
 		return state
 	end,
 
@@ -570,6 +617,8 @@ M.block = {
 			ovnfs.ask_window(cx, "signin", ev.value)
 		elseif ev.ev == "action" and ev.act == "browse" then
 			cx:open(now.view.url(now.state))
+		elseif ev.ev == "action" and ev.act == "list-kind" and ev.value then
+			switch_list(state, ev.value)
 		elseif
 			ev.ev == "action"
 			and not ev.value
